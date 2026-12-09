@@ -7,6 +7,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="BuzzPal">
+<meta name="buzzpal-build" content="2026-12-08.1712">
 <meta name="theme-color" content="#7c5cff">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="icon-192.png">
@@ -93,6 +94,11 @@ label.f{display:block;font-weight:700;margin:10px 0 4px}
 .recharge i{position:absolute;inset:0;width:0;background:linear-gradient(90deg,#facc15,#4ade80);border-radius:99px}
 .recharge-wrap{color:#fff;font-weight:700;text-align:center}
 .kid-foot{display:flex;justify-content:space-between;align-items:center;margin-top:18px;color:#fff}
+.ver{font-size:12px;opacity:.6;text-align:center;margin:12px 0 0}
+.kid-foot .ver{margin:0 8px;opacity:.5}
+.verbox{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px}
+.verbox #verMsg{flex:1 0 100%}
+.verbox #verMsg:empty{display:none}
 .gear{font-size:30px;opacity:.6;padding:12px;border-radius:50%;position:relative;touch-action:none;-webkit-touch-callout:none}
 .gear .ring{position:absolute;inset:0;border-radius:50%;border:3px solid #fff;opacity:0;transform:scale(.5)}
 .gear.holding .ring{animation:hold 1.6s linear forwards}
@@ -587,6 +593,7 @@ svg.wline.late path{animation-delay:.6s}
       <button class="btn big" id="wParent" style="margin-bottom:12px">📱 I'm the parent (first time)</button>
       <button class="btn big ghost" id="wKid">🧒 This is my kid's iPad</button>
       <p class="muted small" style="margin:14px 0 0">👪 <b>Second parent?</b> Don't start here – ask the first parent for an invite QR code (⚙️ Setup → Parents → 🔗).</p>
+      <p class="ver" id="verW"></p>
     </div>
   </div>
 </section>
@@ -656,7 +663,7 @@ svg.wline.late path{animation-delay:.6s}
   <div class="grid" id="kgrid"></div>
   <div class="kid-foot">
     <button class="lastreply hidden" id="lastReply"></button>
-    <span></span>
+    <span class="ver" id="verK"></span>
     <button class="gear" id="gear" aria-label="Parent settings (press and hold)">⚙️<span class="ring"></span></button>
   </div>
 </section>
@@ -768,6 +775,7 @@ svg.wline.late path{animation-delay:.6s}
 
   <!-- SETUP -->
   <div data-pane="setup" class="hidden">
+    <div class="panel verbox"><div><b>📦 App version</b><br><span id="verP"></span></div><button class="btn ghost" id="verCheck">🔄 Check for update</button><div class="muted small" id="verMsg"></div></div>
     <div class="panel parent-only" id="setupSteps">
       <h2>📲 Connect everything</h2>
       <div class="step"><div class="n">1</div><div>
@@ -14727,6 +14735,59 @@ defGame('mole', {
 });
 })();
 
+
+/* =========================================================
+   VERSION & SELF-UPDATE – an iPad/iPhone can hold on to an old copy of the app.
+   Each time the app opens (or comes back on screen) it asks the server for the newest
+   index.html, skipping every cache, and reloads itself when there is a newer one –
+   but never in the middle of a game, and at most once per version per session.
+   ========================================================= */
+const BUZZ_BUILD = '2026-12-08.1712';
+const verText = b => { const m = /^(\d{4})-(\d\d)-(\d\d)\.(\d\d)(\d\d)$/.exec(b || '');
+  return m ? `${+m[3]} ${['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][m[2] - 1]} ${m[1]}, ${m[4]}:${m[5]}` : (b || '?'); };
+$('#verW').textContent = $('#verK').textContent = 'Version ' + verText(BUZZ_BUILD);
+$('#verP').textContent = verText(BUZZ_BUILD);
+let updBusy = false, updAt = 0, updWant = null;
+async function latestBuild(){
+  const r = await fetch(location.pathname + '?bzcheck=' + Date.now(), {cache:'no-store'});
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const find = t => { const m = /<meta name="buzzpal-build" content="([^"@]+)">/.exec(t); return m ? m[1] : null; };
+  if (r.body && r.body.getReader && window.TextDecoder){      // the stamp is near the top: read just the beginning
+    const rd = r.body.getReader(), dec = new TextDecoder(); let t = '';
+    while (t.length < 20000){ const {done, value} = await rd.read(); if (done) break; t += dec.decode(value, {stream:true}); if (find(t)) break; }
+    rd.cancel().catch(() => {});
+    return find(t);
+  }
+  return find(await r.text());
+}
+function updateNow(b){
+  try { sessionStorage.setItem('bzUpd', b); } catch(e){}
+  const u = new URL(location.href); u.searchParams.set('bzv', b); location.replace(u.toString());   // a new address: no cache can answer it
+}
+async function checkUpdate(manual){
+  if (updBusy || BUZZ_BUILD.indexOf('@') >= 0) return 'busy';
+  updBusy = true; updAt = Date.now();
+  try {
+    const b = await latestBuild();
+    if (!b || b === BUZZ_BUILD) return 'same';
+    if (!manual){
+      let tried = null; try { tried = sessionStorage.getItem('bzUpd'); } catch(e){}
+      if (tried === b) return 'tried';
+      if (!$('#gameOv').classList.contains('hidden')){ updWant = b; return 'later'; }
+    }
+    updateNow(b); return 'new';
+  } catch(e){ return 'offline'; }
+  finally { updBusy = false; }
+}
+setTimeout(() => checkUpdate(false), 2500);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - updAt > 120000) checkUpdate(false); });
+new MutationObserver(() => { if (updWant && $('#gameOv').classList.contains('hidden')){ const b = updWant; updWant = null; updateNow(b); } })
+  .observe($('#gameOv'), {attributes:true, attributeFilter:['class']});
+$('#verCheck').onclick = async () => {
+  const m = $('#verMsg'); m.textContent = '⏳ Checking…';
+  const r = await checkUpdate(true);
+  m.textContent = r === 'same' ? '✅ This is the newest version.' : r === 'new' ? '⬇️ Updating…' : r === 'offline' ? '📡 No internet right now – try again later.' : '';
+};
 
 /* =========================================================
    ROUTING / FIRST RUN
