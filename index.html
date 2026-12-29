@@ -1474,6 +1474,13 @@ body.bz-game #kAv::before,body.bz-game .kr-tro.new::after{animation-play-state:p
       <div class="row"><button class="btn ghost" data-copy="myTopic">📋 Copy topic</button><button class="btn ghost" id="testNotif">🔔 Send a test</button></div>
       <p class="muted small" style="margin:6px 0 0">Server stays the default <b>ntfy.sh</b>. Every grown-up has their own topic.</p>
     </div>
+    <div class="panel parent-only">
+      <h2>📮 Sending relay</h2>
+      <p class="small">ntfy.sh no longer accepts messages sent from web pages, so BuzzPal sends through your own free relay. Paste its address (it ends in <b>.workers.dev</b>) and tap Save. It is passed on to the family's other devices.</p>
+      <input id="relayIn" type="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://buzzpal-relay.yourname.workers.dev" style="width:100%">
+      <div class="row" style="margin-top:8px"><button class="btn" id="relaySave">💾 Save and test</button></div>
+      <p class="muted small" id="relayMsg" style="margin:6px 0 0"></p>
+    </div>
     <div class="panel">
       <h2>📱 This device</h2>
       <p class="small" id="tdInfo"></p>
@@ -2100,11 +2107,20 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 function whyFail(e){
   if (!e) return 'unknown error';
   if (e.status === 429) return 'ntfy.sh says: too many messages, wait a little' + (e.said ? ' (' + e.said + ')' : '');
-  if (e.status) return 'ntfy.sh answered ' + e.status + (e.said ? ': ' + e.said : '');
-  if (e.name === 'AbortError') return 'no answer from ntfy.sh in time';
+  if (e.status === 403 && e.said === 'blocked') return 'ntfy.sh blocks sending from web pages – add your relay in ⚙️ Setup';
+  if (e.status) return (relayUrl() ? 'the relay' : 'ntfy.sh') + ' answered ' + e.status + (e.said ? ': ' + e.said : '');
+  if (!relayUrl() && e.name === 'TypeError') return 'ntfy.sh refused it (it blocks web pages) – add your relay in ⚙️ Setup';
+  if (e.name === 'AbortError') return 'no answer from ' + (relayUrl() ? 'the relay' : 'ntfy.sh') + ' in time';
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return 'the phone is offline';
   return String((e.name || 'Error') + ': ' + (e.message || '')).slice(0, 120);
 }
+// SENDING RELAY. Since December 2026 ntfy.sh refuses messages sent straight from web pages, so
+// BuzzPal sends through the family's own small relay (a Cloudflare Worker) that passes them on to
+// ntfy.sh. Reading (live updates, polls) still goes straight to ntfy.sh.
+const RELAY_BUILTIN = '';
+function cleanRelay(u){ u = String(u || '').trim().replace(/\/+$/, ''); if (!u) return ''; if (!/^https?:\/\//i.test(u)) u = 'https://' + u; try { const x = new URL(u); return (x.protocol === 'https:' || /^(127\.0\.0\.1|localhost)$/.test(x.hostname)) ? x.origin + x.pathname.replace(/\/+$/, '') : ''; } catch(e){ return ''; } }
+function relayUrl(){ return cleanRelay(LS.get('relay', '') || (typeof cfg !== 'undefined' && cfg && cfg.relay) || RELAY_BUILTIN || window.BUZZPAL_RELAY || ''); }
+function sendBase(){ return relayUrl() || NTFY; }
 const OUT = {chain:{}, busy:{}, until:0, tokens:40, tokT:Date.now(), wakers:new Set()};
 // a pause between retries that ends early when the wifi or the connection comes back
 const retryPause = ms => new Promise(r => { const done = () => { clearTimeout(t); OUT.wakers.delete(done); r(); }; const t = setTimeout(done, ms); OUT.wakers.add(done); });
@@ -2154,7 +2170,7 @@ async function queuedSend(topic, job){
 async function publish(body, opt){
   const tries = (opt && opt.tries) || 3;
   let sentAt = 0;
-  const r = await queuedSend(body.topic, () => withRetry(async () => { sentAt = Date.now(); return (await ntfyFetch(NTFY + '/', { method:'POST', body: JSON.stringify(body) })).json().catch(() => ({})); }, tries));
+  const r = await queuedSend(body.topic, () => withRetry(async () => { sentAt = Date.now(); return (await ntfyFetch(sendBase() + '/', { method:'POST', body: JSON.stringify(body) })).json().catch(() => ({})); }, tries));
   liveExpectEcho(r, body.topic, sentAt);
   return r;
 }
@@ -2162,7 +2178,7 @@ async function publish(body, opt){
 // The body has no content type, so the browser sends a simple CORS request.
 async function publishFile(topic, blob, filename, extra, tries = 3){
   const q = new URLSearchParams(Object.assign({filename}, extra));
-  return queuedSend(topic, () => withRetry(async () => (await ntfyFetch(`${NTFY}/${topic}?${q}`, { method:'POST', body: new Blob([blob]) }, 90000)).json().catch(() => ({})), tries));
+  return queuedSend(topic, () => withRetry(async () => (await ntfyFetch(`${sendBase()}/${topic}?${q}`, { method:'POST', body: new Blob([blob]) }, 90000)).json().catch(() => ({})), tries));
 }
 
 /* the live connection */
@@ -2308,6 +2324,7 @@ function applyConfig(p){
   if (!(p && p.k === 'config' && p.cfg)) return false;
   if ((p.cfg.updated || 0) <= (cfg.updated || 0)) return false;
   cfg = normalize(Object.assign(cfg, p.cfg)); saveCfg();
+  if (cfg.relay && !LS.get('relay', '')) LS.set('relay', cleanRelay(cfg.relay));
   return true;
 }
 
@@ -2820,6 +2837,7 @@ async function commitDraft({stay=false} = {}){
 async function pushConfig(){
   if (!family) return false;
   try {
+    if (relayUrl() && !cfg.relay) cfg.relay = relayUrl();
     const r = await publish({ topic: T.config(), message: JSON.stringify({k:'config', cfg, by:DEV.id}) }, {tries:5});
     LS.set('cfgPushed', Date.now());
     Object.assign(CFGS, {at:(r && r.time) || Math.floor(nowS()), by:DEV.id, u:cfg.updated || 0}); LS.set('cfgSeen', CFGS);
@@ -2831,6 +2849,8 @@ async function pushConfig(){
 function renderSetup(){
   if (!family) return;
   $('#myTopic').textContent = T.parent(me);
+  if (document.activeElement !== $('#relayIn')) $('#relayIn').value = relayUrl();
+  $('#relayMsg').textContent = relayUrl() ? '✅ Sending through your relay.' : '⚠️ No relay yet – sending will fail until you add one.';
   $('#famCode').textContent = family;
   const d = myDev(), p = meP(), lk = d && liveProf(d.lockedTo);
   $('#tdInfo').innerHTML = d ? `${kindE(d.kind)} <b>${esc(d.name)}</b>${p ? ` · ${avHTML(p, 's')} <b>${esc(p.name)}</b> is signed in` : ''}${lk ? ` · 🔒 locked to ${esc(lk.name)}` : ''}` : '';
@@ -2842,6 +2862,20 @@ function drawQRInto(box, text){
   if (window.QRCode) new QRCode(box, {text, width:400, height:400, correctLevel: QRCode.CorrectLevel.M});
   else box.innerHTML = '<p class="muted small" style="width:200px">QR code could not load – use the link below instead.</p>';
 }
+$('#relaySave').onclick = async () => {
+  const raw = $('#relayIn').value, u = cleanRelay(raw);
+  if (raw.trim() && !u){ $('#relayMsg').textContent = '⚠️ That does not look like an https:// address.'; return; }
+  const old = LS.get('relay', ''); LS.set('relay', u);
+  if (!u){ cfg.relay = ''; saveCfg(); renderSetup(); return; }
+  $('#relayMsg').textContent = '⏳ Testing…';
+  try {
+    await ntfyFetch(u + '/', { method:'POST', body: JSON.stringify({ topic: T.parent(me), title:'BuzzPal', message:'✅ The relay works!' }) });
+    cfg.relay = u; cfg.updated = Date.now(); saveCfg();
+    const ok = await pushConfig();
+    renderSetup();
+    $('#relayMsg').textContent = '✅ It works!' + (ok ? ' Sent to the family\'s other devices too.' : '');
+  } catch(e){ LS.set('relay', old); $('#relayMsg').textContent = '😬 Test failed – ' + whyFail(e); }
+};
 document.addEventListener('click', async e => {
   const b = e.target.closest('[data-copy]'); if (!b) return;
   const txt = $('#' + b.dataset.copy).textContent;
@@ -26796,7 +26830,7 @@ window.BZMut = {
    index.html, skipping every cache, and reloads itself when there is a newer one –
    but never in the middle of a game, and at most once per version per session.
    ========================================================= */
-const BUZZ_BUILD = '2026-12-29.0910';
+const BUZZ_BUILD = '2026-12-29.1000';
 const verText = b => { const m = /^(\d{4})-(\d\d)-(\d\d)\.(\d\d)(\d\d)$/.exec(b || '');
   return m ? `${+m[3]} ${['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][m[2] - 1]} ${m[1]}, ${m[4]}:${m[5]}` : (b || '?'); };
 $('#verW').textContent = $('#verK').textContent = $('#verPk').textContent = 'Version ' + verText(BUZZ_BUILD);
@@ -27626,7 +27660,7 @@ $('#famInvites').addEventListener('click', e => {
   if (x){ const i = HUB.invite[x.dataset.ivdel]; if (i) hubChange('invite', Object.assign({}, i, {del:true}), {a:'invite', x:'cancel'}); }
 });
 $('#famPInv').onchange = () => { if (!iAdmin()) return; hubChange('family', Object.assign({id:'f'}, famRec(), {pInv:$('#famPInv').checked}), {a:'cfg'}); };
-$('#famCfgPush').onclick = async () => { const ok = await pushConfig(); toast(ok ? '📤 Sent!' : '😬 Could not send right now'); renderFamily(); };
+$('#famCfgPush').onclick = async () => { const ok = await pushConfig(); toast(ok ? '📤 Sent!' : '😬 Could not send right now' + (relayUrl() ? '' : ' – add your relay in ⚙️ Setup'), 5000); renderFamily(); };
 
 /* ---- editing a profile ---- */
 let PE = null;
